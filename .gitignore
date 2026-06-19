@@ -1,0 +1,12 @@
+# .NET
+**/bin/
+**/obj/
+*.user
+
+# Node / web
+web/node_modules/
+web/dist/
+
+# misc
+*.log
+.DS_Store

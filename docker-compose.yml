@@ -1,0 +1,163 @@
+# Local reference stack for the Large Document Processing System.
+# Postgres (system of record) + MinIO (S3 object storage) + LocalStack (SQS only)
+# + the .NET API and tiling Worker + the React web app. MinIO stands in for S3
+# and the CDN (public tiles bucket); LocalStack provides the SQS queue + DLQ.
+#
+#   docker compose up postgres minio localstack   # infra only
+#   docker compose up --build                      # full stack
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pdf
+      POSTGRES_PASSWORD: pdf
+      POSTGRES_DB: pdfproc
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Applied once, on first init of an empty data dir:
+      - ./infra/sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pdf -d pdfproc"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Object storage (S3). High-performance, S3-compatible, validates SigV4 like
+  # real S3 (closer to prod than LocalStack's S3).
+  minio:
+    image: minio/minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_API_CORS_ALLOW_ORIGIN: "*"        # browser PUTs/GETs (presigned + tiles)
+      MINIO_KMS_SECRET_KEY: "minio-key:OSMM+vkKUTCvQs9YL/CVMIMt43HFhkUpqJxTmGl6rYw="  # enables SSE-S3
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console
+    volumes:
+      - miniodata:/data
+
+  # One-shot: creates buckets + WORM + public tiles + lifecycle, then exits.
+  minio-init:
+    image: minio/mc
+    depends_on:
+      - minio
+    environment:
+      MINIO_ENDPOINT: "http://minio:9000"
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    entrypoint: ["/bin/sh", "/init.sh"]
+    volumes:
+      - ./infra/minio/init.sh:/init.sh:ro
+
+  # SQS only (the queue + DLQ). S3 now lives in MinIO.
+  localstack:
+    image: localstack/localstack:3
+    environment:
+      SERVICES: sqs
+      DEBUG: "0"
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "4566:4566"
+    volumes:
+      - ./infra/localstack/init:/etc/localstack/init/ready.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "awslocal sqs get-queue-url --queue-name pdf-processing"]
+      interval: 6s
+      timeout: 5s
+      retries: 20
+
+  api:
+    build:
+      context: ./src
+      dockerfile: PdfProcessing.Api/Dockerfile
+    environment:
+      ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=pdfproc;Username=pdf;Password=pdf"
+      # S3 -> MinIO
+      Aws__S3ServiceUrl: "http://minio:9000"
+      Aws__PublicS3Url: "http://localhost:9000"     # host-reachable, baked into presigned URLs
+      Aws__S3AccessKey: minioadmin
+      Aws__S3SecretKey: minioadmin
+      # SQS -> LocalStack
+      Aws__SqsServiceUrl: "http://localstack:4566"
+      Aws__SqsAccessKey: test
+      Aws__SqsSecretKey: test
+      Aws__Region: us-east-1
+      Aws__OriginalsBucket: originals
+      Aws__TilesBucket: tiles
+      Aws__QueueName: pdf-processing
+      Aws__PublicTilesUrl: "http://localhost:9000/tiles"
+      ASPNETCORE_URLS: "http://+:8080"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
+  worker:
+    build:
+      context: ./src
+      dockerfile: PdfProcessing.Worker/Dockerfile
+    # Two competing consumers — safe because jobs are idempotent and SQS gives each
+    # message to one worker at a time (visibility timeout). Stands in for the
+    # autoscaled ECS/EKS pool. Scale further with: docker compose up -d --scale worker=N
+    deploy:
+      replicas: 2
+    environment:
+      ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=pdfproc;Username=pdf;Password=pdf"
+      # S3 -> MinIO
+      Aws__S3ServiceUrl: "http://minio:9000"
+      Aws__S3AccessKey: minioadmin
+      Aws__S3SecretKey: minioadmin
+      # SQS -> LocalStack
+      Aws__SqsServiceUrl: "http://localstack:4566"
+      Aws__SqsAccessKey: test
+      Aws__SqsSecretKey: test
+      Aws__Region: us-east-1
+      Aws__OriginalsBucket: originals
+      Aws__TilesBucket: tiles
+      Aws__QueueName: pdf-processing
+      Worker__RenderDpi: "300"
+      Worker__TileSize: "256"
+      Worker__Overlap: "1"
+      # Keep heartbeat extension aligned with the short local visibility timeout.
+      Worker__VisibilityExtensionSeconds: "300"
+      # Speed knobs (docs/04). (B) tile pages concurrently — big win. Keep
+      # VIPS_CONCURRENCY low so page-parallelism doesn't oversubscribe CPU
+      # (effective threads ≈ PageParallelism × VIPS_CONCURRENCY).
+      Worker__PageParallelism: "4"
+      VIPS_CONCURRENCY: "2"
+      # (A) per-page tile-upload concurrency. MinIO handles concurrent PUTs well
+      # (unlike LocalStack), so parallel upload is a win — 4 here; raise (8–16) for real S3.
+      Worker__TileUploadParallelism: "4"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
+  # React viewer/uploader, built and served by nginx. The browser (not this
+  # container) calls the API at localhost:8080 and tiles at localhost:9000 (MinIO),
+  # so those just need to be host-published (they are).
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    ports:
+      - "5173:80"
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
+  miniodata:

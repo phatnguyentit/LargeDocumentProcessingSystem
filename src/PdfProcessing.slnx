@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="PdfProcessing.Api/PdfProcessing.Api.csproj" />
+  <Project Path="PdfProcessing.Core/PdfProcessing.Core.csproj" />
+  <Project Path="PdfProcessing.Worker/PdfProcessing.Worker.csproj" />
+</Solution>
